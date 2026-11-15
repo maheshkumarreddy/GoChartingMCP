@@ -9,6 +9,7 @@ via Model Context Protocol (MCP) with:
 import os
 import sys
 import json
+import asyncio
 import uvicorn
 from typing import Dict, Any, List, Optional
 from mcp.server.mcpserver import MCPServer
@@ -25,7 +26,7 @@ from browser_controller import controller
 MCP_ADMIN_TOKEN = os.environ.get("MCP_ADMIN_TOKEN", "").strip()
 
 # Initialize MCP Server
-mcp = MCPServer(name="GoCharting-OrderFlow-MCP", version="2.3.0")
+mcp = MCPServer(name="GoCharting-OrderFlow-MCP", version="2.3.1")
 
 
 async def auto_sync_if_needed():
@@ -467,28 +468,33 @@ def list_active_charts() -> Dict[str, Any]:
 @mcp.tool()
 async def get_historical_orderflow(
     symbol: str = "NIFTY_FUT",
-    start_date: str = "2026-11-12",
+    start_date: str = "2026-11-13",
     end_date: Optional[str] = None,
     include_ladder: bool = False,
+    exclude_post_close: bool = False,
     limit: int = 500
 ) -> Dict[str, Any]:
     """
     Retrieves historical 1-minute order flow footprint candles from persistent SQLite DB for backtesting.
     Returns chronologically sorted bars (oldest to newest) with:
     - OHLCV price action
-    - Net Delta, intra-candle Min Delta and Max Delta
+    - Net Delta, intra-candle Min Delta and Max Delta (note: min_delta & max_delta are price-rung extremes across the footprint ladder)
     - Point of Control (POC) price
     - Cumulative Volume Delta (CVD)
     - Open Interest (OI) & OI change
-    - Institutional Positioning Quadrant (LONG_BUILDUP, SHORT_COVERING, SHORT_BUILDUP, LONG_LIQUIDATION)
-    - Order flow signals (Absorption at Day High/Low, Stacked Imbalances, CVD Divergence)
+    - Institutional Positioning Quadrant (9-variable vocabulary: LONG_BUILDUP, SHORT_COVERING, SHORT_BUILDUP, LONG_UNWINDING, ABSORPTION_BUY, ABSORPTION_SELL, SHORT_COVERING_DIV, LONG_UNWINDING_DIV, NEUTRAL_OI)
+    - Directional Positioning Bias: 'BULLISH', 'BEARISH', or 'NEUTRAL' mapped from the quadrant
+    - Order flow signals: Absorption at Day High/Low, Stacked Imbalances, CVD Divergence
     - Optional full tick delta ladders per candle (include_ladder=True)
+    - Optional exclusion of post-close auction bars (exclude_post_close=True drops 15:31-15:39 bars)
+    - Multi-symbol queries: pass comma-separated symbols (e.g. 'NIFTY_FUT, NIFTY 25100 CE')
     
     Parameters:
-    - symbol: Target symbol (e.g. 'NIFTY_FUT', '25000 PE', '25300 CE').
-    - start_date: Starting date in 'YYYY-MM-DD' format (e.g. '2026-11-10').
+    - symbol: Target symbol or comma-separated symbols (e.g. 'NIFTY_FUT', 'NIFTY_FUT, NIFTY 25100 CE').
+    - start_date: Starting date in 'YYYY-MM-DD' format (e.g. '2026-11-13').
     - end_date: Optional ending date in 'YYYY-MM-DD' format (defaults to start_date for single-day analysis).
     - include_ladder: If True, returns full tick delta ladder levels for deep footprint inspection.
+    - exclude_post_close: If True, excludes the 9 post-market auction bars (15:31 to 15:39 IST).
     - limit: Maximum candles to return (default 500, up to 2000).
     """
     await auto_sync_if_needed()
@@ -497,7 +503,30 @@ async def get_historical_orderflow(
         start_date=start_date,
         end_date=end_date,
         include_ladder=include_ladder,
+        exclude_post_close=exclude_post_close,
         limit=min(limit, 2000)
+    )
+
+
+@mcp.tool()
+async def get_session_summary(
+    symbol: str = "NIFTY_FUT",
+    date: str = "2026-11-13",
+    exclude_post_close: bool = False
+) -> Dict[str, Any]:
+    """
+    Computes full-day aggregates in one call for fast sanity checks and backtest validation:
+    - Day Open, High, Low, Close, Price Change
+    - Total Matched Volume, Day Net Delta, CVD Open & Close
+    - 9-variable Quadrant distribution & 3-bias distribution (Bullish/Bearish/Neutral)
+    - Aggregated signal counts (Absorption at High/Low, CVD Divergence, Stacked Imbalances)
+    - Session completeness (detects missing minutes / gap check)
+    """
+    await auto_sync_if_needed()
+    return store.get_session_summary(
+        symbol=symbol,
+        date=date,
+        exclude_post_close=exclude_post_close
     )
 
 
@@ -521,13 +550,29 @@ def get_available_history_dates(symbol: Optional[str] = None) -> Dict[str, Any]:
 async def archive_current_session_now() -> Dict[str, Any]:
     """
     Manually forces a sync from all open GoCharting tabs and commits all footprint candles
-    to the persistent historical database immediately.
+    to the persistent historical database immediately, returning per-symbol counts committed.
     """
     await auto_sync_if_needed()
+    
+    from history_db import history_db
+    total_committed = 0
+    per_sym_committed = {}
+    
+    for item in store.list_active_symbols():
+        sym = item.get("symbol")
+        candles = store.get_history(sym, limit=500)
+        if candles:
+            res = history_db.save_candles(candles)
+            count = res.get("total_saved", len(candles))
+            per_sym_committed[sym] = count
+            total_committed += count
+            
     stats = store.get_history_db_stats()
     return {
         "status": "ok",
-        "message": "Current session candles successfully synced and archived to database.",
+        "message": f"Successfully archived {total_committed} candle(s) across {len(per_sym_committed)} active symbol(s).",
+        "symbols_archived": per_sym_committed,
+        "total_candles_committed": total_committed,
         "database_stats": stats
     }
 
@@ -585,7 +630,7 @@ async def handle_command(request: Request):
 
 @mcp.custom_route("/health", methods=["GET"])
 async def health_check(request: Request):
-    return PlainTextResponse("GoCharting Order Flow MCP Server v2.3.0 OK")
+    return PlainTextResponse("GoCharting Order Flow MCP Server v2.3.1 OK")
 
 
 @mcp.custom_route("/api/status", methods=["GET"])
@@ -594,7 +639,7 @@ async def get_status(request: Request):
     await auto_sync_if_needed()
     return JSONResponse({
         "status": "online",
-        "version": "2.3.0",
+        "version": "2.3.1",
         "service": "GoCharting Order Flow MCP Server",
         "transport": "SSE on /sse",
         "database": store.get_history_db_stats(),
@@ -603,7 +648,7 @@ async def get_status(request: Request):
 
 
 # ==========================================
-# BUILD SSE APP
+# BUILD SSE APP & BACKGROUND TASKS
 # ==========================================
 
 # Official MCP SSE Starlette app with 0.0.0.0 host binding
@@ -619,11 +664,65 @@ app.add_middleware(
 )
 
 
+async def background_auto_archiver():
+    """
+    Runs continuously in the background:
+    - Syncs live footprint candles from open browser tabs every 60 seconds.
+    - During market hours & session close (09:15 to 16:00 IST), automatically commits candles to SQLite.
+    - On shutdown, cleanly flushes all active in-memory candles to SQLite.
+    """
+    import asyncio
+    from datetime import datetime, timezone, timedelta
+    from history_db import history_db
+
+    IST_TZ = timezone(timedelta(hours=5, minutes=30))
+    print("[AutoArchiver] Background session archiver initialized.")
+
+    while True:
+        try:
+            await asyncio.sleep(60)
+            now = datetime.now(IST_TZ)
+            # 1. Sync live footprint from tabs
+            await auto_sync_if_needed()
+
+            # 2. Automatically persist active session candles to DB during trading day
+            if 9 <= now.hour <= 16:
+                for item in store.list_active_symbols():
+                    sym = item.get("symbol")
+                    candles = store.get_history(sym, limit=500)
+                    if candles:
+                        history_db.save_candles(candles)
+        except asyncio.CancelledError:
+            print("[AutoArchiver] Server stopping, flushing final session cache to database...")
+            for item in store.list_active_symbols():
+                sym = item.get("symbol")
+                candles = store.get_history(sym, limit=500)
+                if candles:
+                    history_db.save_candles(candles)
+            break
+        except Exception:
+            pass
+
+
+def _start_auto_archiver_thread():
+    """Spawns background archiver thread on server startup."""
+    import threading
+    t = threading.Thread(
+        target=lambda: asyncio.run(background_auto_archiver()),
+        daemon=True,
+        name="AutoArchiverThread"
+    )
+    t.start()
+
+
+_start_auto_archiver_thread()
+
+
 def main():
     port = int(os.environ.get("PORT", 8765))
     host = os.environ.get("HOST", "0.0.0.0")
     print("=" * 60)
-    print(f"🚀 GoCharting Order Flow MCP Server running on http://localhost:{port}")
+    print(f"🚀 GoCharting Order Flow MCP Server v2.3.1 running on http://localhost:{port}")
     print(f"📡 MCP Streamable HTTP (Antigravity): http://localhost:{port}/mcp")
     print(f"📡 MCP Legacy SSE (Claude Desktop):   http://localhost:{port}/sse")
     print(f"📊 Browser Bridge Feed Endpoint:       http://localhost:{port}/api/feed")

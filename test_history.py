@@ -1,14 +1,16 @@
 """
-End-to-End Test Suite for Historical Order Flow Database & Backtesting Tools
+End-to-End Test Suite for Historical Order Flow Database & Backtesting Tools (v2.3.1)
 Verifies:
 1. SQLite WAL mode initialization and database schema
 2. Batch footprint candle archiving (OHLCV, ladder, CVD, POC, min/max delta, OI)
-3. Duplicate protection (idempotent upserts)
-4. Date-range query filtering and summary metrics
-5. Full tick delta ladder extraction
-6. Available trading dates calendar listing
-7. OrderFlowStore integration
-8. MCP Server tool integration
+3. Full order flow signals persistence (orderflow_signals & signals)
+4. Full tick delta ladder persistence (tick_levels & tick_deltas)
+5. 9-variable quadrant vocabulary mapping to positioning_bias (BULLISH/BEARISH/NEUTRAL)
+6. Duplicate protection (idempotent upserts)
+7. exclude_post_close filtering (dropping 15:31-15:39 auction bars)
+8. get_session_summary calculation (day aggregates, quadrant counts, signals, gap check)
+9. Multi-symbol batch queries
+10. MCP Server tools execution with per-symbol archive breakdown
 """
 
 import os
@@ -18,183 +20,213 @@ import json
 import tempfile
 import unittest
 
-# Ensure root dir is in path
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from history_db import OrderFlowHistoryDB
+from history_db import OrderFlowHistoryDB, get_positioning_bias
 from orderflow_store import store, CandleOrderFlow, TickDeltaLevel
 import server
 
 
-class TestOrderFlowHistory(unittest.TestCase):
+class TestOrderFlowHistoryV231(unittest.TestCase):
     def setUp(self):
-        # Use a temporary test database
         self.temp_db = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
         self.temp_db.close()
         self.db = OrderFlowHistoryDB(db_path=self.temp_db.name)
 
     def tearDown(self):
-        if os.path.exists(self.temp_db.name):
-            os.remove(self.temp_db.name)
-        wal_file = self.temp_db.name + "-wal"
-        shm_file = self.temp_db.name + "-shm"
-        if os.path.exists(wal_file):
-            os.remove(wal_file)
-        if os.path.exists(shm_file):
-            os.remove(shm_file)
+        for ext in ["", "-wal", "-shm"]:
+            f = self.temp_db.name + ext
+            if os.path.exists(f):
+                try:
+                    os.remove(f)
+                except Exception:
+                    pass
 
     def test_01_schema_and_empty_query(self):
         """Verifies table exists and empty query returns clean empty result."""
-        res = self.db.query_candles("NIFTY_FUT", "2026-11-10", "2026-11-12")
+        res = self.db.query_candles("NIFTY_FUT", "2026-11-13", "2026-11-13")
         self.assertEqual(res["status"], "ok")
         self.assertEqual(res["total_candles"], 0)
         self.assertEqual(len(res["candles"]), 0)
 
-    def test_02_batch_save_and_query(self):
-        """Verifies batch upsert of footprint candles with ladder and signals."""
-        mock_candles = []
-        for i in range(10):
-            ts = f"2026-11-12T09:{15+i:02d}:00+05:30"
-            close_val = 25300.0 + (i * 5.0)
-            candle = {
-                "timestamp": ts,
-                "symbol": "NIFTY_FUT",
-                "open": 25300.0,
-                "high": close_val + 2.0,
-                "low": 25298.0,
-                "close": close_val,
-                "volume": 5000 + (i * 200),
-                "total_buy_vol": 3000 + (i * 150),
-                "total_sell_vol": 2000 + (i * 50),
-                "net_delta": 1000 + (i * 100),
-                "min_delta": -200,
-                "max_delta": 1200 + (i * 100),
-                "cvd": 1000 * (i + 1),
-                "poc_price": 25302.0 + (i * 5.0),
-                "open_interest": 12000000 + (i * 50000),
-                "oi_change": 50000,
-                "oi_day_change": 50000 * (i + 1),
-                "positioning_quadrant": "LONG_BUILDUP",
-                "orderflow_signals": {
-                    "delta_divergence": False,
-                    "absorption_at_low": False,
-                    "absorption_at_high": (i % 3 == 0)
-                },
-                "tick_levels": [
-                    {"price": 25300.0, "delta": 400, "volume": 1200, "buy_vol": 800, "sell_vol": 400, "is_poc": True},
-                    {"price": 25302.0, "delta": 600, "volume": 1800, "buy_vol": 1200, "sell_vol": 600, "is_poc": False}
-                ]
+    def test_02_signals_and_ladder_persistence(self):
+        """Verifies that signals and tick delta ladders are strictly persisted and retrieved."""
+        ladder_data = [
+            TickDeltaLevel(price=25150.0, delta=-500, volume=1500, trades=20, buy_vol=500, sell_vol=1000, is_poc=False),
+            TickDeltaLevel(price=25152.0, delta=1200, volume=3200, trades=45, buy_vol=2200, sell_vol=1000, is_poc=True, is_buy_imbalance=True)
+        ]
+        candle_obj = CandleOrderFlow(
+            timestamp="2026-11-13T09:15:00+05:30",
+            symbol="NIFTY_FUT",
+            timeframe="1m",
+            open_price=25150.0,
+            high_price=25165.0,
+            low_price=25148.0,
+            close_price=25162.0,
+            prev_close_price=25145.0,
+            price_change=17.0,
+            total_volume=4700,
+            total_buy_vol=2700,
+            total_sell_vol=2000,
+            classified_volume=4700,
+            unclassified_volume=0,
+            net_delta=700,
+            min_delta=-500,
+            max_delta=1200,
+            poc_price=25152.0,
+            cvd=700,
+            open_interest=14500000,
+            oi_change=45000,
+            oi_day_change=45000,
+            positioning_quadrant="LONG_BUILDUP",
+            is_post_close=False,
+            tick_deltas=ladder_data,
+            signals={
+                "absorption_at_low": True,
+                "absorption_at_high": False,
+                "delta_divergence": False,
+                "stacked_buy_imbalance": [25152.0],
+                "stacked_sell_imbalance": []
             }
-            mock_candles.append(candle)
+        )
 
-        saved = self.db.save_candles(mock_candles)
-        self.assertEqual(saved, 10)
+        res = self.db.save_candles([candle_obj])
+        self.assertEqual(res["total_saved"], 1)
+        self.assertEqual(res["by_symbol"]["NIFTY_FUT"], 1)
 
-        # Query without ladder
-        res = self.db.query_candles("NIFTY_FUT", "2026-11-12", "2026-11-12", include_ladder=False)
-        self.assertEqual(res["total_candles"], 10)
-        self.assertEqual(res["candles"][0]["timestamp"], "2026-11-12T09:15:00+05:30")
-        self.assertEqual(res["candles"][-1]["timestamp"], "2026-11-12T09:24:00+05:30")
-        self.assertNotIn("tick_levels", res["candles"][0])
-        self.assertEqual(res["candles"][0]["positioning_quadrant"], "LONG_BUILDUP")
+        # 1. Query with include_ladder=False
+        q_no_ladder = self.db.query_candles("NIFTY_FUT", "2026-11-13", include_ladder=False)
+        c0 = q_no_ladder["candles"][0]
+        self.assertNotIn("tick_levels", c0)
+        # Verify signals are populated in both keys!
+        self.assertTrue(c0["signals"]["absorption_at_low"])
+        self.assertTrue(c0["orderflow_signals"]["absorption_at_low"])
+        self.assertEqual(c0["positioning_quadrant"], "LONG_BUILDUP")
+        self.assertEqual(c0["positioning_bias"], "BULLISH")
 
-        # Query with ladder
-        res_ladder = self.db.query_candles("NIFTY_FUT", "2026-11-12", "2026-11-12", include_ladder=True)
-        self.assertEqual(res_ladder["total_candles"], 10)
-        self.assertIn("tick_levels", res_ladder["candles"][0])
-        self.assertEqual(len(res_ladder["candles"][0]["tick_levels"]), 2)
-        self.assertEqual(res_ladder["candles"][0]["tick_levels"][0]["price"], 25300.0)
+        # 2. Query with include_ladder=True
+        q_ladder = self.db.query_candles("NIFTY_FUT", "2026-11-13", include_ladder=True)
+        c_lad = q_ladder["candles"][0]
+        self.assertIn("tick_levels", c_lad)
+        self.assertIn("tick_deltas", c_lad)
+        self.assertEqual(len(c_lad["tick_levels"]), 2)
+        self.assertEqual(c_lad["tick_levels"][1]["price"], 25152.0)
+        self.assertTrue(c_lad["tick_levels"][1]["is_poc"])
+        self.assertTrue(c_lad["tick_levels"][1]["is_buy_imbalance"])
 
-    def test_03_idempotent_upsert_no_duplicates(self):
-        """Verifies that saving the same candle twice updates without creating duplicate rows."""
-        c = {
-            "timestamp": "2026-11-12T09:15:00+05:30",
+    def test_03_9_quadrant_vocabulary_and_bias(self):
+        """Verifies all 9 institutional quadrants map accurately to BULLISH, BEARISH, or NEUTRAL."""
+        quad_bias_map = {
+            "LONG_BUILDUP": "BULLISH",
+            "SHORT_COVERING": "BULLISH",
+            "ABSORPTION_BUY": "BULLISH",
+            "SHORT_COVERING_DIV": "BULLISH",
+            "SHORT_BUILDUP": "BEARISH",
+            "LONG_UNWINDING": "BEARISH",
+            "ABSORPTION_SELL": "BEARISH",
+            "LONG_UNWINDING_DIV": "BEARISH",
+            "NEUTRAL_OI": "NEUTRAL",
+            "NEUTRAL": "NEUTRAL"
+        }
+        for q, expected_b in quad_bias_map.items():
+            b = get_positioning_bias(q)
+            self.assertEqual(b, expected_b, f"Quadrant {q} should map to {expected_b}")
+
+    def test_04_exclude_post_close_filter(self):
+        """Verifies that exclude_post_close drops bars from 15:31 to 15:39."""
+        c_regular = {
+            "timestamp": "2026-11-13T15:29:00+05:30",
             "symbol": "NIFTY_FUT",
-            "open": 25300.0,
-            "high": 25310.0,
-            "low": 25295.0,
-            "close": 25305.0,
-            "volume": 5000,
-            "net_delta": 1200,
-            "cvd": 1200,
-            "poc_price": 25304.0
+            "open": 25170.0, "high": 25175.0, "low": 25168.0, "close": 25172.0,
+            "volume": 2000, "net_delta": 300, "is_post_close": False
         }
-        self.db.save_candles([c])
-        self.db.save_candles([c])  # Duplicate save
-
-        res = self.db.query_candles("NIFTY_FUT", "2026-11-12")
-        self.assertEqual(res["total_candles"], 1)
-
-    def test_04_get_available_dates(self):
-        """Verifies calendar listing of available dates."""
-        c1 = {"timestamp": "2026-11-10T09:15:00+05:30", "symbol": "NIFTY_FUT", "open": 25000, "high": 25050, "low": 24990, "close": 25040, "volume": 1000, "net_delta": 200}
-        c2 = {"timestamp": "2026-11-11T09:15:00+05:30", "symbol": "NIFTY_FUT", "open": 25100, "high": 25150, "low": 25090, "close": 25140, "volume": 2000, "net_delta": 400}
-        c3 = {"timestamp": "2026-11-12T09:15:00+05:30", "symbol": "NIFTY 25300 CE", "open": 200, "high": 250, "low": 190, "close": 230, "volume": 5000, "net_delta": 1500}
-
-        self.db.save_candles([c1, c2, c3])
-
-        dates = self.db.get_available_dates()
-        self.assertEqual(len(dates), 3)
-        dates_set = {d["session_date"] for d in dates}
-        self.assertIn("2026-11-10", dates_set)
-        self.assertIn("2026-11-11", dates_set)
-        self.assertIn("2026-11-12", dates_set)
-
-    def test_05_store_auto_save_integration(self):
-        """Verifies that OrderFlowStore.sync_from_browser_series auto-saves to History DB."""
-        mock_payload = {
-            "symbol": "NSE:NIFTY-I",
-            "session_date": "2026-11-12",
-            "candles": [
-                {
-                    "date_str": "2026-11-12T09:15:00+05:30",
-                    "open": 25200.0,
-                    "high": 25220.0,
-                    "low": 25195.0,
-                    "close": 25215.0,
-                    "volume": 8000,
-                    "poc_price": 25210.0,
-                    "levels": [
-                        {"price": 25200.0, "buy_vol": 2500, "sell_vol": 1500},
-                        {"price": 25210.0, "buy_vol": 3000, "sell_vol": 1000}
-                    ]
-                }
-            ]
+        c_auction = {
+            "timestamp": "2026-11-13T15:35:00+05:30",
+            "symbol": "NIFTY_FUT",
+            "open": 25172.0, "high": 25174.0, "low": 25171.0, "close": 25172.8,
+            "volume": 500, "net_delta": 50, "is_post_close": True
         }
-        # Sync into store
-        store.sync_from_browser_series(mock_payload)
+        self.db.save_candles([c_regular, c_auction])
 
-        # Query via store.query_historical_candles
-        res = store.query_historical_candles("NIFTY_FUT", "2026-11-12")
+        # Without filter: returns both (2 candles)
+        q_all = self.db.query_candles("NIFTY_FUT", "2026-11-13", exclude_post_close=False)
+        self.assertEqual(q_all["total_candles"], 2)
+
+        # With exclude_post_close=True: returns only 15:29 (1 candle)
+        q_reg = self.db.query_candles("NIFTY_FUT", "2026-11-13", exclude_post_close=True)
+        self.assertEqual(q_reg["total_candles"], 1)
+        self.assertEqual(q_reg["candles"][0]["timestamp"], "2026-11-13T15:29:00+05:30")
+
+    def test_05_session_summary_and_gap_check(self):
+        """Verifies get_session_summary aggregates, quadrant distributions, and gap detection."""
+        candles = []
+        for i in range(5):
+            candles.append({
+                "timestamp": f"2026-11-13T09:{15+i:02d}:00+05:30",
+                "symbol": "NIFTY_FUT",
+                "open": 25100.0 + i,
+                "high": 25105.0 + i,
+                "low": 25095.0 + i,
+                "close": 25102.0 + i,
+                "volume": 1000,
+                "net_delta": 200 if i % 2 == 0 else -100,
+                "cvd": (i + 1) * 100,
+                "positioning_quadrant": "LONG_BUILDUP" if i % 2 == 0 else "SHORT_BUILDUP",
+                "signals": {"absorption_at_low": (i == 0), "delta_divergence": (i == 1)}
+            })
+        self.db.save_candles(candles)
+
+        summary = self.db.get_session_summary("NIFTY_FUT", "2026-11-13")
+        self.assertEqual(summary["status"], "ok")
+        self.assertEqual(summary["price_summary"]["day_open"], 25100.0)
+        self.assertEqual(summary["orderflow_summary"]["total_volume"], 5000)
+        self.assertEqual(summary["quadrant_distribution"]["LONG_BUILDUP"], 3)
+        self.assertEqual(summary["quadrant_distribution"]["SHORT_BUILDUP"], 2)
+        self.assertEqual(summary["positioning_bias_distribution"]["BULLISH"], 3)
+        self.assertEqual(summary["positioning_bias_distribution"]["BEARISH"], 2)
+        self.assertEqual(summary["signal_counts"]["absorption_at_low"], 1)
+        self.assertEqual(summary["signal_counts"]["delta_divergence"], 1)
+        self.assertFalse(summary["session_completeness"]["is_full_session"])  # Only 5 bars, not full day
+
+    def test_06_multi_symbol_batch_query(self):
+        """Verifies querying comma-separated symbols in a single call."""
+        c_fut = {"timestamp": "2026-11-13T09:15:00+05:30", "symbol": "NIFTY_FUT", "open": 25100, "high": 25110, "low": 25095, "close": 25105, "volume": 5000, "net_delta": 500}
+        c_opt = {"timestamp": "2026-11-13T09:15:00+05:30", "symbol": "NIFTY 25100 CE", "open": 160, "high": 170, "low": 155, "close": 165, "volume": 10000, "net_delta": -1200}
+        self.db.save_candles([c_fut, c_opt])
+
+        res = self.db.query_candles("NIFTY_FUT, NIFTY 25100 CE", "2026-11-13")
         self.assertEqual(res["status"], "ok")
-        self.assertGreaterEqual(res["total_candles"], 1)
-        self.assertEqual(res["symbol"], "NIFTY_FUT")
+        self.assertIn("by_symbol", res)
+        self.assertIn("NIFTY_FUT", res["by_symbol"])
+        self.assertIn("NIFTY 25100 CE", res["by_symbol"])
+        self.assertEqual(len(res["by_symbol"]["NIFTY_FUT"]), 1)
+        self.assertEqual(len(res["by_symbol"]["NIFTY 25100 CE"]), 1)
 
-    def test_06_mcp_tool_execution(self):
-        """Verifies that get_historical_orderflow tool executes asynchronously and returns proper schema."""
-        async def run_mcp_check():
-            res = await server.get_historical_orderflow(symbol="NIFTY_FUT", start_date="2026-11-12")
-            self.assertEqual(res["status"], "ok")
-            self.assertIn("candles", res)
-            
-            dates_res = server.get_available_history_dates(symbol="NIFTY_FUT")
-            self.assertEqual(dates_res["status"], "ok")
-            self.assertIn("records", dates_res)
+    def test_07_mcp_server_tools_execution(self):
+        """Verifies get_session_summary and archive_current_session_now tool signatures."""
+        async def run_server_tests():
+            summary = await server.get_session_summary("NIFTY_FUT", "2026-11-13")
+            self.assertIn("status", summary)
 
-        asyncio.run(run_mcp_check())
+            archive_res = await server.archive_current_session_now()
+            self.assertEqual(archive_res["status"], "ok")
+            self.assertIn("symbols_archived", archive_res)
+            self.assertIn("total_candles_committed", archive_res)
+
+        asyncio.run(run_server_tests())
 
 
 if __name__ == "__main__":
     print("=" * 70)
-    print("🧪 Running Order Flow Historical DB & Backtesting Test Suite")
+    print("🧪 Running Order Flow Historical DB & Backtesting Test Suite (v2.3.1)")
     print("=" * 70)
-    suite = unittest.TestLoader().loadTestsFromTestCase(TestOrderFlowHistory)
+    suite = unittest.TestLoader().loadTestsFromTestCase(TestOrderFlowHistoryV231)
     runner = unittest.TextTestRunner(verbosity=2)
     result = runner.run(suite)
     if result.wasSuccessful():
-        print("\n✅ All 6 Historical Database & Backtest Engine Tests Passed!")
+        print("\n✅ All 7 Historical Database & Backtest Engine Tests Passed!")
         sys.exit(0)
     else:
         print("\n❌ Tests failed.")

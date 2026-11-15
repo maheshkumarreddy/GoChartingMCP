@@ -652,6 +652,7 @@ class MultiChartOrderFlowStore:
         start_date: str,
         end_date: Optional[str] = None,
         include_ladder: bool = False,
+        exclude_post_close: bool = False,
         limit: int = 1000
     ) -> Dict[str, Any]:
         """Queries historical footprint candles from persistent SQLite DB for backtesting."""
@@ -662,7 +663,23 @@ class MultiChartOrderFlowStore:
             start_date=start_date,
             end_date=end_date,
             include_ladder=include_ladder,
+            exclude_post_close=exclude_post_close,
             limit=limit
+        )
+
+    def get_session_summary(
+        self,
+        symbol: str,
+        date: str,
+        exclude_post_close: bool = False
+    ) -> Dict[str, Any]:
+        """Computes day aggregates, quadrant distributions, signals, and gap checks in one call."""
+        from history_db import history_db
+        target = self.resolve_symbol(symbol) or symbol
+        return history_db.get_session_summary(
+            symbol=target,
+            date=date,
+            exclude_post_close=exclude_post_close
         )
 
     def get_historical_dates(self, symbol: Optional[str] = None) -> List[Dict[str, Any]]:
