@@ -453,6 +453,13 @@ class MultiChartOrderFlowStore:
         processed_descending = list(reversed(processed_chronological))
         self.candles[symbol] = processed_descending[:self.max_candles]
 
+        # Automatically archive every processed candle to persistent historical database
+        try:
+            from history_db import history_db
+            history_db.save_candles(processed_chronological)
+        except Exception as db_err:
+            print(f"[HistoryDB Warning] Failed to archive candles: {db_err}")
+
     def get_latest_candle(self, symbol: str) -> Optional[CandleOrderFlow]:
         target = self.resolve_symbol(symbol)
         chart = self.candles.get(target, [])
@@ -638,6 +645,36 @@ class MultiChartOrderFlowStore:
         cmd = self.pending_command
         self.pending_command = None
         return cmd
+
+    def query_historical_candles(
+        self,
+        symbol: str,
+        start_date: str,
+        end_date: Optional[str] = None,
+        include_ladder: bool = False,
+        limit: int = 1000
+    ) -> Dict[str, Any]:
+        """Queries historical footprint candles from persistent SQLite DB for backtesting."""
+        from history_db import history_db
+        target = self.resolve_symbol(symbol) or symbol
+        return history_db.query_candles(
+            symbol=target,
+            start_date=start_date,
+            end_date=end_date,
+            include_ladder=include_ladder,
+            limit=limit
+        )
+
+    def get_historical_dates(self, symbol: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Returns all recorded trading dates and symbols stored in the historical database."""
+        from history_db import history_db
+        target = self.resolve_symbol(symbol) if symbol else None
+        return history_db.get_available_dates(target)
+
+    def get_history_db_stats(self) -> Dict[str, Any]:
+        """Returns storage metrics of the historical database."""
+        from history_db import history_db
+        return history_db.get_db_stats()
 
 
 # Global shared instance

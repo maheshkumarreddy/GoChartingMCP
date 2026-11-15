@@ -311,6 +311,42 @@ async def run_tests():
         print(f"   ❌ FAIL: {e}")
 
     # ---------------------------------------------------------
+    # Test 13: Order Flow Historical Database & Backtest Engine
+    # ---------------------------------------------------------
+    total += 1
+    print("\n[Test 13] Testing Historical Database Storage & Backtest Query API...")
+    try:
+        from history_db import history_db
+        test_candle = {
+            "timestamp": "2026-11-12T09:15:00+05:30",
+            "symbol": "NIFTY_FUT",
+            "open": 25200.0,
+            "high": 25220.0,
+            "low": 25195.0,
+            "close": 25215.0,
+            "volume": 8000,
+            "poc_price": 25210.0,
+            "net_delta": 1500,
+            "cvd": 1500,
+            "positioning_quadrant": "LONG_BUILDUP",
+            "tick_levels": [{"price": 25210.0, "delta": 500, "volume": 1000, "buy_vol": 750, "sell_vol": 250, "is_poc": True}]
+        }
+        saved_count = history_db.save_candles([test_candle])
+        query_res = await server.get_historical_orderflow(symbol="NIFTY_FUT", start_date="2026-11-12", include_ladder=True)
+        dates_res = server.get_available_history_dates(symbol="NIFTY_FUT")
+
+        if query_res.get("status") == "ok" and query_res.get("total_candles", 0) >= 1 and dates_res.get("status") == "ok":
+            c0 = query_res["candles"][0]
+            print(f"   ✅ PASS: Historical DB stored {saved_count} candle(s); query retrieved {query_res.get('total_candles')} candle(s).")
+            print(f"            First bar: {c0.get('timestamp')} | Close: {c0.get('close')} | Delta: {c0.get('net_delta')} | Quadrant: {c0.get('positioning_quadrant')}")
+            print(f"            Available session dates: {[d['session_date'] for d in dates_res.get('records', [])]}")
+            passed += 1
+        else:
+            print(f"   ❌ FAIL: Historical query failed: {query_res}")
+    except Exception as e:
+        print(f"   ❌ FAIL: {e}")
+
+    # ---------------------------------------------------------
     # Summary
     # ---------------------------------------------------------
     print("\n" + "=" * 75)

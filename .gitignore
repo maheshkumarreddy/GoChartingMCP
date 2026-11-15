@@ -29,6 +29,11 @@ browser_hook.js
 # macOS
 .DS_Store
 
+# Database files
+*.db
+*.db-wal
+*.db-shm
+
 # Temporary files
 /tmp/
 *.tmp

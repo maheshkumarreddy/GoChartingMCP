@@ -25,7 +25,7 @@ from browser_controller import controller
 MCP_ADMIN_TOKEN = os.environ.get("MCP_ADMIN_TOKEN", "").strip()
 
 # Initialize MCP Server
-mcp = MCPServer(name="GoCharting-OrderFlow-MCP", version="2.2.1")
+mcp = MCPServer(name="GoCharting-OrderFlow-MCP", version="2.3.0")
 
 
 async def auto_sync_if_needed():
@@ -464,6 +464,74 @@ def list_active_charts() -> Dict[str, Any]:
     }
 
 
+@mcp.tool()
+async def get_historical_orderflow(
+    symbol: str = "NIFTY_FUT",
+    start_date: str = "2026-11-12",
+    end_date: Optional[str] = None,
+    include_ladder: bool = False,
+    limit: int = 500
+) -> Dict[str, Any]:
+    """
+    Retrieves historical 1-minute order flow footprint candles from persistent SQLite DB for backtesting.
+    Returns chronologically sorted bars (oldest to newest) with:
+    - OHLCV price action
+    - Net Delta, intra-candle Min Delta and Max Delta
+    - Point of Control (POC) price
+    - Cumulative Volume Delta (CVD)
+    - Open Interest (OI) & OI change
+    - Institutional Positioning Quadrant (LONG_BUILDUP, SHORT_COVERING, SHORT_BUILDUP, LONG_LIQUIDATION)
+    - Order flow signals (Absorption at Day High/Low, Stacked Imbalances, CVD Divergence)
+    - Optional full tick delta ladders per candle (include_ladder=True)
+    
+    Parameters:
+    - symbol: Target symbol (e.g. 'NIFTY_FUT', '25000 PE', '25300 CE').
+    - start_date: Starting date in 'YYYY-MM-DD' format (e.g. '2026-11-10').
+    - end_date: Optional ending date in 'YYYY-MM-DD' format (defaults to start_date for single-day analysis).
+    - include_ladder: If True, returns full tick delta ladder levels for deep footprint inspection.
+    - limit: Maximum candles to return (default 500, up to 2000).
+    """
+    await auto_sync_if_needed()
+    return store.query_historical_candles(
+        symbol=symbol,
+        start_date=start_date,
+        end_date=end_date,
+        include_ladder=include_ladder,
+        limit=min(limit, 2000)
+    )
+
+
+@mcp.tool()
+def get_available_history_dates(symbol: Optional[str] = None) -> Dict[str, Any]:
+    """
+    Lists all recorded trading dates, symbols, and candle counts stored in the historical database
+    ready for quantitative backtesting and strategy evaluation.
+    """
+    dates = store.get_historical_dates(symbol=symbol)
+    stats = store.get_history_db_stats()
+    return {
+        "status": "ok",
+        "database_stats": stats,
+        "available_records_count": len(dates),
+        "records": dates
+    }
+
+
+@mcp.tool()
+async def archive_current_session_now() -> Dict[str, Any]:
+    """
+    Manually forces a sync from all open GoCharting tabs and commits all footprint candles
+    to the persistent historical database immediately.
+    """
+    await auto_sync_if_needed()
+    stats = store.get_history_db_stats()
+    return {
+        "status": "ok",
+        "message": "Current session candles successfully synced and archived to database.",
+        "database_stats": stats
+    }
+
+
 # ==========================================
 # HTTP ENDPOINTS FOR BROWSER BRIDGE
 # ==========================================
@@ -517,18 +585,19 @@ async def handle_command(request: Request):
 
 @mcp.custom_route("/health", methods=["GET"])
 async def health_check(request: Request):
-    return PlainTextResponse("GoCharting Order Flow MCP Server v2.2.1 OK")
+    return PlainTextResponse("GoCharting Order Flow MCP Server v2.3.0 OK")
 
 
 @mcp.custom_route("/api/status", methods=["GET"])
 async def get_status(request: Request):
-    """Health check and active symbols overview."""
+    """Health check, active symbols overview, and historical DB status."""
     await auto_sync_if_needed()
     return JSONResponse({
         "status": "online",
-        "version": "2.2.1",
+        "version": "2.3.0",
         "service": "GoCharting Order Flow MCP Server",
         "transport": "SSE on /sse",
+        "database": store.get_history_db_stats(),
         "active_symbols": store.list_active_symbols()
     })
 
